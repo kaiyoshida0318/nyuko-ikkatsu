@@ -158,6 +158,11 @@ export type RowCorrection = {
   deleted?: boolean;
   /** notArrivedReason で外された行を、手動で入庫に戻した */
   restored?: boolean;
+  /**
+   * 前の便の原価に上乗せする（本体は前の便で入庫済みで、袋・付属品だけがこの便で届いた行）。
+   * この便では入庫せず、費用だけを前の便の原価に足す。
+   */
+  addToPrevious?: boolean;
 };
 
 export type RowCorrectionMap = Record<string, RowCorrection>;
@@ -171,6 +176,8 @@ export type ProcessResult = {
   sourceExtractedRows?: ExtractedRow[];
   sourceOtherRows?: OtherPackingRow[];
   extracted: ExtractedRow[];
+  /** 「前の便の原価に上乗せ」にした行。入庫（NE・オーダーの消し込み・入庫リスト）の対象外で、原価計算だけに使う */
+  supplementRows?: ExtractedRow[];
   otherRows: OtherPackingRow[];
   productHubRecords: ProductHubRecord[];
   matchResult: MatchResult;

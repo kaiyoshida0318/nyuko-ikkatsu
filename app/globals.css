@@ -4848,3 +4848,50 @@ html[data-theme="dark"] .cost-table td:nth-child(2) {
 .cost-material-option small {
   white-space: nowrap;
 }
+
+/* 前の便の原価に上乗せ（袋・付属品だけが後の便で届いたとき） */
+.cost-supplements {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+}
+
+.cost-supplements h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.cost-supplement {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.cost-supplement > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cost-supplement--error {
+  color: var(--danger);
+}
+
+.cost-row-action {
+  display: block;
+  margin: 4px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cost-issue-card--warning .cost-editor-fields {
+  margin-top: 10px;
+}

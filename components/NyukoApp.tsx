@@ -14,6 +14,7 @@ import {
 import { saveAs } from "file-saver";
 import CostPanel, { type CostRegistrationState } from "@/components/CostPanel";
 import { computeCosts } from "@/lib/costing";
+import type { PreviousLot } from "@/lib/costTypes";
 import {
   buildCostRegistrationPayload,
   fetchCostRules,
@@ -21,6 +22,7 @@ import {
   saveMaterialRule,
   saveUnitRule,
   filterGenkaByLatest,
+  fetchPreviousLots,
 } from "@/lib/costStore";
 import type { CostRules, MaterialRule, NeStockBefore } from "@/lib/costTypes";
 import { detectFileRole } from "@/lib/fileRoles";
@@ -893,7 +895,7 @@ function buildEditableRows(result: ProcessResult): EditableExtractedRow[] {
 
 function getCorrectionValue(
   correction: RowCorrection | undefined,
-  key: Exclude<keyof RowCorrection, "deleted" | "restored">,
+  key: Exclude<keyof RowCorrection, "deleted" | "restored" | "addToPrevious">,
   fallback: string,
 ) {
   const value = correction?.[key];
@@ -1626,6 +1628,9 @@ export default function NyukoApp() {
   const [backfillMessage, setBackfillMessage] = useState<string | null>(null);
   const [costRegistration, setCostRegistration] =
     useState<CostRegistrationState | null>(null);
+  // 上乗せ先の候補（商品ごとの「この便より前でいちばん新しい便」）。null = まだ調べていない・調べられない
+  const [previousLots, setPreviousLots] = useState<Map<string, PreviousLot> | null>(null);
+  const [previousLotsError, setPreviousLotsError] = useState<string | null>(null);
   const bulkInputRef = useRef<HTMLInputElement>(null);
   const hasCheckedSavedWorkStateRef = useRef(false);
   const isLoggedIn = Boolean(productHubSettings.accessToken);
@@ -2032,6 +2037,21 @@ export default function NyukoApp() {
     });
   }
 
+  // 「前の便の原価に上乗せ」の切り替え。上乗せにした行は入庫（NE・オーダーの消し込み・入庫リスト）から外れる
+  async function setRowsAddToPrevious(rowIds: string[], addToPrevious: boolean) {
+    if (rowIds.length === 0) return;
+    const nextCorrections: RowCorrectionMap = { ...corrections };
+    for (const rowId of rowIds) {
+      nextCorrections[rowId] = { ...(corrections[rowId] ?? {}), addToPrevious };
+    }
+    setCorrections(nextCorrections);
+    await runWithCorrections(nextCorrections, {
+      keepActiveTab: true,
+      keepCurrentResult: true,
+      preserveScroll: true,
+    });
+  }
+
   async function setRowRestored(rowId: string, restored: boolean) {
     const nextCorrections: RowCorrectionMap = {
       ...corrections,
@@ -2231,11 +2251,27 @@ ${detail}`);
     setCostRegistration({ ...state, status: "updating", message: "Supabaseへ登録しています…" });
     try {
       const registered = await registerCostReceipt(state.payload);
+      const wantedSupplements = state.payload.supplements?.length ?? 0;
+      if (wantedSupplements > 0 && !registered.supplements) {
+        // 古い cost_lots.sql のままだと、上乗せが黙って無視される
+        setCostRegistration({
+          ...state,
+          status: "error",
+          result: registered,
+          message:
+            `便の登録は終わりましたが、前の便の原価への上乗せ（${wantedSupplements}件）は登録されていません。` +
+            "Supabase の SQL Editor で supabase/cost_lots.sql を実行してから「再試行」してください（登録済みの便は二重に登録されません）。",
+        });
+        return;
+      }
       setCostRegistration({
         ...state,
         status: "done",
         result: registered,
-        message: `${state.payload.shipments.length}便・${state.payload.lots.length}件の原価をもとに、NEの在庫数と照合して登録しました。`,
+        message:
+          state.payload.lots.length > 0
+            ? `${state.payload.shipments.length}便・${state.payload.lots.length}件の原価をもとに、NEの在庫数と照合して登録しました。`
+            : "前の便の原価への上乗せを登録しました。",
       });
     } catch (err) {
       setCostRegistration({
@@ -2269,7 +2305,7 @@ ${detail}`);
     setReflectError(null);
     setBackfillMessage(null);
     const plan = buildCostRegistrationPayload(costResult, null, { mode: "backfill" });
-    if (plan.payload.lots.length === 0) {
+    if (plan.payload.lots.length === 0 && (plan.payload.supplements?.length ?? 0) === 0) {
       setReflectError("登録できる便がありません（入庫数が0、または原価データがありません）。");
       return;
     }
@@ -2319,8 +2355,32 @@ ${detail}`);
       reflectStatus.ne === "updating"
     )
       return;
+    // 前の便の原価に上乗せする行のうち、上乗せ先（前の便）が見つからないもの
+    const supplementsWithoutTarget = (costResult?.supplements ?? []).filter((item) => {
+      const prev = previousLots?.get(`${item.shipmentId}@@${item.productCodeLc}`);
+      return previousLots !== null && !prev?.prevShipmentId;
+    });
+    if (supplementsWithoutTarget.length > 0) {
+      const proceed = window.confirm(
+        `「前の便の原価に上乗せ」にした次の商品は、前の便が登録されていないため上乗せできません。
+${supplementsWithoutTarget.map((item) => item.productCode).join("、")}
+このまま進めると、この分の費用はどの商品の原価にも入りません。続行しますか？`,
+      );
+      if (!proceed) return;
+    }
+
     if (result.neRows.length === 0) {
       updateReflectStatus("ne", "done");
+      // 入庫する商品がなく、前の便への上乗せだけがある場合
+      const only = costResult ? buildCostRegistrationPayload(costResult, new Set()) : null;
+      if (only && (only.payload.supplements?.length ?? 0) > 0) {
+        await runCostRegistration({
+          status: "updating",
+          payload: { ...only.payload, lots: [], stock: [] },
+          skippedCodes: [],
+          message: "",
+        });
+      }
       return;
     }
 
@@ -2396,8 +2456,9 @@ ${detail}`);
       return;
     }
 
-    if (plan && plan.payload.lots.length > 0) {
-      if (!stockBefore) {
+    const hasSupplements = (plan?.payload.supplements?.length ?? 0) > 0;
+    if (plan && (plan.payload.lots.length > 0 || hasSupplements)) {
+      if (plan.payload.lots.length > 0 && !stockBefore) {
         setCostRegistration({
           status: "error",
           payload: { ...plan.payload, stock: [] },
@@ -2409,7 +2470,7 @@ ${detail}`);
       }
       await runCostRegistration({
         status: "updating",
-        payload: { ...plan.payload, stock: stockBefore },
+        payload: { ...plan.payload, stock: stockBefore ?? [] },
         skippedCodes: plan.skippedCodes,
         message: "",
       });
@@ -2468,8 +2529,49 @@ ${detail}`);
 
   const costResult = useMemo(() => {
     if (!result?.costSources || result.costSources.length === 0) return null;
-    return computeCosts(result.costSources, result.extracted, costRules);
+    return computeCosts(
+      result.costSources,
+      [
+        ...result.extracted,
+        // 「前の便の原価に上乗せ」にした行：入庫数には数えず、費用だけを集める
+        ...(result.supplementRows ?? []).map((row) => ({ ...row, supplement: true })),
+      ],
+      costRules,
+    );
   }, [result, costRules]);
+
+  // 上乗せ先の候補を調べる（商品ごとの「この便より前でいちばん新しい便」）。登録が終わったら調べ直す
+  const previousLotPairsKey = useMemo(() => {
+    if (!costResult) return "";
+    const pairs = [
+      ...costResult.codes.filter((code) => code.units > 0).map((code) => [code.productCode, code.shipmentId]),
+      ...costResult.supplements.map((item) => [item.productCode, item.shipmentId]),
+    ].sort((a, b) => a.join("@@").localeCompare(b.join("@@")));
+    return pairs.length > 0 ? JSON.stringify(pairs) : "";
+  }, [costResult]);
+  const costRegistrationStatus = costRegistration?.status ?? null;
+  useEffect(() => {
+    if (!previousLotPairsKey || !isLoggedIn || costRegistrationStatus === "updating") return;
+    let cancelled = false;
+    const pairs = (JSON.parse(previousLotPairsKey) as string[][]).map(([productCode, shipmentId]) => ({
+      productCode,
+      shipmentId,
+    }));
+    fetchPreviousLots(pairs)
+      .then((map) => {
+        if (cancelled) return;
+        setPreviousLots(map);
+        setPreviousLotsError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPreviousLots(null);
+        setPreviousLotsError(err instanceof Error ? err.message : "前の便を調べられませんでした。");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [previousLotPairsKey, isLoggedIn, costRegistrationStatus]);
 
   const neRowsWithGenka = useMemo(() => {
     if (!result) return [];
@@ -2828,6 +2930,10 @@ ${detail}`);
           onSaveMaterialRule={handleSaveMaterialRule}
           onReloadRules={() => void loadCostRules()}
           onRetryRegistration={() => void retryCostRegistration()}
+          previousLots={previousLots}
+          previousLotsError={previousLotsError}
+          busy={isProcessing}
+          onSetAddToPrevious={(rowIds, value) => void setRowsAddToPrevious(rowIds, value)}
         />
       )}
 

@@ -5,6 +5,7 @@ import type {
   CostLine,
   CostResult,
   CostRules,
+  CostSupplement,
   NeGenkaRow,
   ShipmentCostSource,
   ShipmentCostSummary,
@@ -28,7 +29,13 @@ export type CostingExtractedRow = {
   quantityMismatch: boolean;
   key?: string;
   packingQuantities?: number[];
+  /** 前の便の原価に上乗せする行（この便では入庫しない） */
+  supplement?: boolean;
 };
+
+export function previousLotKey(shipmentId: string, productCodeLc: string): string {
+  return `${shipmentId}@@${productCodeLc}`;
+}
 
 export function materialRuleKey(orderNo: string, itemNo: string): string {
   return `${orderNo.trim()}__${itemNo.trim()}`;
@@ -160,6 +167,7 @@ type CodeAccumulator = {
   messages: Set<string>;
   hasError: boolean;
   hasWarning: boolean;
+  rowIds: Set<string>;
 };
 
 export function computeCosts(
@@ -169,6 +177,9 @@ export function computeCosts(
 ): CostResult {
   const issues: CostIssue[] = [];
   const rowById = new Map(extractedRows.map((row) => [row.rowId, row]));
+  // 前の便の原価に上乗せする行：入庫数には数えず、費用だけを別に集める
+  const supplementRowIds = new Set(extractedRows.filter((row) => row.supplement).map((row) => row.rowId));
+  const supplementMap = new Map<string, CostSupplement>();
   const orderedSources = [...sources].sort((a, b) => a.shipmentId.localeCompare(b.shipmentId));
 
   // 1. 同じ行(rowId)が複数便にまたがる場合の入庫数の按分用：便ごとの出荷数
@@ -179,6 +190,7 @@ export function computeCosts(
       if (line.shipQty <= 0) continue;
       if (line.tokens.length === 1 && line.shipQty < line.purchaseQty) partialRowIds.add(line.tokens[0].rowId);
       for (const token of line.tokens) {
+        if (supplementRowIds.has(token.rowId)) continue;
         const byShipment = piecesByRow.get(token.rowId) ?? new Map<string, number>();
         byShipment.set(source.shipmentId, (byShipment.get(source.shipmentId) ?? 0) + line.shipQty);
         piecesByRow.set(token.rowId, byShipment);
@@ -235,6 +247,7 @@ export function computeCosts(
 
     // この便で入庫するコード（修正後のコード）と入庫数
     const unitsByCode = new Map<string, { productCode: string; units: number }>();
+    const rowIdsByCode = new Map<string, Set<string>>();
     for (const line of source.lines) {
       if (line.shipQty <= 0) continue;
       for (const token of line.tokens) {
@@ -248,6 +261,7 @@ export function computeCosts(
         const current = unitsByCode.get(row.productCodeLc) ?? { productCode: row.productCode, units: 0 };
         current.units += units;
         unitsByCode.set(row.productCodeLc, current);
+        rowIdsByCode.set(row.productCodeLc, (rowIdsByCode.get(row.productCodeLc) ?? new Set()).add(token.rowId));
       }
     }
 
@@ -265,6 +279,7 @@ export function computeCosts(
           messages: new Set(),
           hasError: false,
           hasWarning: false,
+          rowIds: rowIdsByCode.get(codeLc) ?? new Set(),
         };
         codeMap.set(key, acc);
       }
@@ -361,6 +376,36 @@ export function computeCosts(
             line,
           });
         }
+        continue;
+      }
+
+      // 行の●▲がすべて「前の便の原価に上乗せ」→ この便の商品には配らず、上乗せ分として集める
+      const supplementRows = line.tokens
+        .filter((token) => supplementRowIds.has(token.rowId))
+        .map((token) => rowById.get(token.rowId)!);
+      if (supplementRows.length > 0 && supplementRows.length === line.tokens.length) {
+        const weightTotal = supplementRows.reduce((sum, row) => sum + Math.max(row.receivedQuantity, 0), 0);
+        supplementRows.forEach((row) => {
+          const key = previousLotKey(source.shipmentId, row.productCodeLc);
+          const entry: CostSupplement = supplementMap.get(key) ?? {
+            shipmentId: source.shipmentId,
+            sourceFile: source.sourceFile,
+            productCode: row.productCode,
+            productCodeLc: row.productCodeLc,
+            total: emptyBreakdown(),
+            totalJpy: 0,
+            lineNos: [],
+            rowIds: [],
+          };
+          const factor = weightTotal > 0 ? Math.max(row.receivedQuantity, 0) / weightTotal : 1 / supplementRows.length;
+          addScaled(entry.total, cost, factor);
+          entry.totalJpy = breakdownTotal(entry.total);
+          if (!entry.lineNos.includes(line.lineNo)) entry.lineNos.push(line.lineNo);
+          if (!entry.rowIds.includes(row.rowId)) entry.rowIds.push(row.rowId);
+          supplementMap.set(key, entry);
+          costedRowIds.add(row.rowId);
+        });
+        allocatedJpy += lineTotal;
         continue;
       }
 
@@ -508,7 +553,9 @@ export function computeCosts(
   }
 
   // 原価データのないコード（手入力行など）
-  const noCost = extractedRows.filter((row) => row.receivedQuantity > 0 && !costedRowIds.has(row.rowId));
+  const noCost = extractedRows.filter(
+    (row) => row.receivedQuantity > 0 && !row.supplement && !costedRowIds.has(row.rowId),
+  );
   if (noCost.length > 0) {
     issues.push({
       level: "warning",
@@ -586,6 +633,7 @@ export function computeCosts(
           unitBreakdown: scaled(pool.total, 1 / pool.units),
           status: hasError ? "error" : acc.hasWarning ? "warning" : "ok",
           messages,
+          rowIds: [...acc.rowIds],
         } satisfies CodeCost;
       }
       const unitCost = acc.units > 0 ? totalJpy / acc.units : 0;
@@ -601,6 +649,7 @@ export function computeCosts(
         unitBreakdown: acc.units > 0 ? scaled(acc.total, 1 / acc.units) : emptyBreakdown(),
         status: hasError ? "error" : acc.hasWarning ? "warning" : "ok",
         messages,
+        rowIds: [...acc.rowIds],
       } satisfies CodeCost;
     })
     .sort(
@@ -624,7 +673,11 @@ export function computeCosts(
       genkaTnk: toNeGenka(code.unitCost),
     }));
 
-  return { shipments, codes, issues, neGenka };
+  const supplements = [...supplementMap.values()].sort(
+    (a, b) => a.productCodeLc.localeCompare(b.productCodeLc) || a.shipmentId.localeCompare(b.shipmentId),
+  );
+
+  return { shipments, codes, issues, neGenka, supplements };
 }
 
 /** NEの原価単価は整数で送る（小数を送ってアップロード全体が失敗するのを避ける） */

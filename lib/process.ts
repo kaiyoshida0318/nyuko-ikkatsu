@@ -38,11 +38,15 @@ function normalizeQuantity(value: string, fallback: number): number {
 function applyCorrections(
   extracted: ExtractedRow[],
   corrections: RowCorrectionMap,
+  // normal：入庫する行 / supplement：「前の便の原価に上乗せ」にした行（入庫しない）
+  pick: "normal" | "supplement" = "normal",
 ): ExtractedRow[] {
   return extracted.flatMap((row) => {
     const correction = corrections[row.rowId];
-    // 本体が届いていない可能性がある行は、手動で戻さない限り入庫しない
-    if (row.notArrivedReason && !correction?.restored) return [];
+    const isSupplement = Boolean(correction?.addToPrevious) && !correction?.deleted;
+    if (isSupplement !== (pick === "supplement")) return [];
+    // 本体が届いていない可能性がある行は、手動で戻さない限り入庫しない（上乗せにした行はそのまま使う）
+    if (!isSupplement && row.notArrivedReason && !correction?.restored) return [];
     if (!correction) return [row];
     if (correction.deleted) return [];
 
@@ -107,6 +111,7 @@ async function buildProcessResultFromRows(
 ): Promise<ProcessResult> {
   const parsedAndManualRows = [...sourceExtractedRows, ...manualRows];
   const extracted = applyCorrections(parsedAndManualRows, corrections);
+  const supplementRows = applyCorrections(parsedAndManualRows, corrections, "supplement");
   const otherRows = applyOtherCorrections(sourceOtherRows, corrections);
   const productCodes = [...new Set(extracted.map((row) => row.productCode))];
   const productRecords = await fetchProductHubRecords(
@@ -143,6 +148,7 @@ async function buildProcessResultFromRows(
     // sourceOtherRowsは画像dataUrlを含むため、localStorage容量を圧迫しないよう保存しない。
     sourceExtractedRows,
     extracted,
+    supplementRows,
     otherRows,
     productHubRecords: productRecords,
     matchResult,

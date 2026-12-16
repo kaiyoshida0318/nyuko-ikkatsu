@@ -6,9 +6,11 @@ import type {
   CostIssue,
   CostResult,
   CostRules,
+  CostSupplement,
   MaterialRule,
+  PreviousLot,
 } from "@/lib/costTypes";
-import { materialRuleKey } from "@/lib/costing";
+import { materialRuleKey, previousLotKey } from "@/lib/costing";
 import type {
   CostRegistrationPayload,
   CostRegistrationResult,
@@ -35,7 +37,16 @@ type CostPanelProps = {
   onSaveMaterialRule: (rule: MaterialRule) => Promise<void>;
   onReloadRules: () => void;
   onRetryRegistration: () => void;
+  /** 上乗せ先の候補（商品ごとの「この便より前でいちばん新しい便」）。null = 調べていない・調べられない */
+  previousLots: Map<string, PreviousLot> | null;
+  previousLotsError: string | null;
+  busy: boolean;
+  /** 行を「前の便の原価に上乗せ（入庫しない）」に切り替える／戻す */
+  onSetAddToPrevious: (rowIds: string[], value: boolean) => void;
 };
+
+/** 1個あたり原価が前の便のこの割合より安ければ、「袋・付属品だけが届いた」可能性ありとして知らせる */
+const SUPPLEMENT_HINT_RATIO = 0.5;
 
 const yen = (value: number, digits = 0) =>
   `¥${value.toLocaleString("ja-JP", { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
@@ -93,6 +104,15 @@ export default function CostPanel(props: CostPanelProps) {
   const problemRows = rows.filter((row) => row.status !== "ok");
   const visibleRows = showAllRows ? rows : problemRows.length > 0 ? problemRows : rows.slice(0, 12);
   const allIssues = [...errors, ...warnings];
+  const supplements = cost?.supplements ?? [];
+  // 前の便よりずっと安い → 袋・付属品だけが届いた可能性（同じ注文が複数便に分かれた行は、まとめて計算済みなので除く）
+  const supplementHints = rows.flatMap((row) => {
+    const prev = props.previousLots?.get(previousLotKey(row.shipmentId, row.productCodeLc));
+    if (!prev?.prevShipmentId || !prev.prevUnitCost || prev.prevUnitCost <= 0) return [];
+    if (row.units <= 0 || row.rowIds.length === 0 || row.status === "error") return [];
+    if (row.unitCost >= prev.prevUnitCost * SUPPLEMENT_HINT_RATIO) return [];
+    return [{ row, prev }];
+  });
 
   return (
     <section className="preview-panel cost-panel">
@@ -160,6 +180,55 @@ export default function CostPanel(props: CostPanelProps) {
       {props.registration && <RegistrationBox state={props.registration} onRetry={props.onRetryRegistration} />}
 
       {props.rulesLoading && <p className="cost-muted">保存済みの設定を読み込み中…</p>}
+
+      {supplementHints.length > 0 && !props.locked && (
+        <div className="cost-issues">
+          {supplementHints.map(({ row, prev }) => (
+            <div key={`hint-${row.shipmentId}-${row.productCodeLc}`} className="cost-issue-card cost-issue-card--warning">
+              <div className="cost-issue-top">
+                <span className="cost-issue-badge">確認</span>
+                <strong>袋・付属品だけが届いた可能性があります：{row.productCode}</strong>
+              </div>
+              <p className="cost-issue-body">
+                この便の1個あたり原価は {unitYen(row.unitCost)} で、前の便（{shipmentLabel(prev.prevShipmentId!)}、
+                {count(prev.prevQtyIn ?? 0)}個）の {unitYen(prev.prevUnitCost ?? 0)} よりずっと安くなっています。
+                本体は前の便で入庫済みで、袋や付属品だけが今回届いた場合は、下のボタンを押してください。
+                この便では入庫せず（NEの在庫数は増やさず）、費用 {yen(row.totalJpy)} だけを前の便の原価に足します。
+                本体が届いているなら、そのままで構いません。
+              </p>
+              <div className="cost-editor-fields">
+                <button
+                  type="button"
+                  className="cost-secondary"
+                  disabled={props.busy}
+                  onClick={() => props.onSetAddToPrevious(row.rowIds, true)}
+                >
+                  前の便の原価に上乗せする（入庫しない）
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {supplements.length > 0 && (
+        <div className="cost-supplements">
+          <h3>前の便の原価に上乗せ（この便では入庫しない）</h3>
+          {supplements.map((item) => (
+            <SupplementRow
+              key={`${item.shipmentId}-${item.productCodeLc}`}
+              item={item}
+              prev={props.previousLots?.get(previousLotKey(item.shipmentId, item.productCodeLc))}
+              known={props.previousLots !== null}
+              locked={props.locked || props.busy}
+              onCancel={() => props.onSetAddToPrevious(item.rowIds, false)}
+            />
+          ))}
+          {props.previousLotsError && (
+            <p className="cost-issue cost-issue--error">前の便を調べられませんでした：{props.previousLotsError}</p>
+          )}
+        </div>
+      )}
 
       {allIssues.length > 0 && (
         <div className="cost-issues">
@@ -252,6 +321,19 @@ export default function CostPanel(props: CostPanelProps) {
                   <td>
                     <span className={`cost-status cost-status--${row.status}`}>{statusLabel(row.status)}</span>
                     {row.messages.length > 0 && <small className="cost-row-note">{row.messages.join(" / ")}</small>}
+                    {!props.locked &&
+                      row.rowIds.length > 0 &&
+                      props.previousLots?.get(previousLotKey(row.shipmentId, row.productCodeLc))?.prevShipmentId && (
+                        <button
+                          type="button"
+                          className="cost-link-button cost-row-action"
+                          disabled={props.busy}
+                          title="本体は前の便で入庫済みで、袋・付属品だけがこの便で届いたときに使います。この便では入庫せず、費用だけを前の便の原価に足します"
+                          onClick={() => props.onSetAddToPrevious(row.rowIds, true)}
+                        >
+                          前の便に上乗せ
+                        </button>
+                      )}
                   </td>
                 </tr>
               );
@@ -264,6 +346,56 @@ export default function CostPanel(props: CostPanelProps) {
         「保留」は入力が必要な項目が残っている商品で、NEの原価は更新しません。
       </p>
     </section>
+  );
+}
+
+function SupplementRow({
+  item,
+  prev,
+  known,
+  locked,
+  onCancel,
+}: {
+  item: CostSupplement;
+  prev: PreviousLot | undefined;
+  /** 前の便を調べ終わっている */
+  known: boolean;
+  locked: boolean;
+  onCancel: () => void;
+}) {
+  const hasTarget = Boolean(prev?.prevShipmentId && prev.prevQtyIn && prev.prevQtyIn > 0);
+  const added = hasTarget ? item.totalJpy / prev!.prevQtyIn! : 0;
+  const lines = [...item.lineNos].sort((a, b) => a - b).join("・");
+  return (
+    <div className={`cost-supplement ${known && !hasTarget ? "cost-supplement--error" : ""}`}>
+      <div>
+        <strong>{item.productCode}</strong>
+        <span>
+          {shipmentLabel(item.shipmentId)}の{lines}行目・費用 {yen(item.totalJpy)}
+        </span>
+        {!known ? (
+          <span className="cost-muted">前の便を確認中…</span>
+        ) : !hasTarget ? (
+          <span>
+            前の便が登録されていないため、上乗せできません。「取り消す」で通常どおり入庫するか、このまま進めると費用は原価に入りません。
+          </span>
+        ) : prev!.supplementApplied ? (
+          <span>
+            {shipmentLabel(prev!.prevShipmentId!)}（{count(prev!.prevQtyIn!)}個）に登録済みです。今の原価 {unitYen(prev!.prevUnitCost ?? 0)}
+          </span>
+        ) : (
+          <span>
+            {shipmentLabel(prev!.prevShipmentId!)}（{count(prev!.prevQtyIn!)}個）の原価に足します：
+            {unitYen(prev!.prevUnitCost ?? 0)} → <strong>{unitYen((prev!.prevUnitCost ?? 0) + added)}</strong>（＋{unitYen(added)}）
+          </span>
+        )}
+      </div>
+      {!locked && (
+        <button type="button" className="cost-link-button" onClick={onCancel}>
+          取り消す
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -294,6 +426,15 @@ function RegistrationBox({ state, onRetry }: { state: CostRegistrationState; onR
             {(state.result.revalued_opening_lots ?? 0) > 0 && ` / 旧原価在庫の原価を置き換え ${state.result.revalued_opening_lots}件`}
           </span>
         )}
+        {(state.result?.supplements ?? []).map((item) => (
+          <span key={`${item.source_shipment_id}-${item.product_code}`}>
+            {item.status === "added"
+              ? `前の便に上乗せ：${item.product_code} の ${shipmentLabel(item.target_shipment_id ?? "")}（${count(item.qty_in ?? 0)}個）を ${unitYen(Number(item.unit_cost_before ?? 0))} → ${unitYen(Number(item.unit_cost_after ?? 0))}（＋${unitYen(Number(item.unit_added ?? 0))}）。NEの原価は変えていません。`
+              : item.status === "already"
+                ? `前の便に上乗せ：${item.product_code} は登録済みのため、足していません。`
+                : `前の便に上乗せ：${item.product_code} は前の便が登録されていないため、足せませんでした（この費用は原価に入っていません）。`}
+          </span>
+        ))}
         {state.skippedCodes.length > 0 && (
           <small>NE更新の対象外のため便を登録しなかったコード：{state.skippedCodes.join(", ")}</small>
         )}

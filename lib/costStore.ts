@@ -1,9 +1,10 @@
-import { breakdownTotal, materialRuleKey } from "./costing";
+import { breakdownTotal, materialRuleKey, previousLotKey } from "./costing";
 import type {
   CostResult,
   CostRules,
   MaterialRule,
   NeStockBefore,
+  PreviousLot,
 } from "./costTypes";
 import { supabase } from "./supabaseClient";
 
@@ -122,6 +123,18 @@ export type CostRegistrationPayload = {
     received_at?: string;
   }>;
   stock: NeStockBefore[];
+  /** 前の便の原価への上乗せ（袋・付属品だけが後の便で届いた行の費用。金額は合計の円） */
+  supplements?: Array<{
+    product_code: string;
+    source_shipment_id: string;
+    total_jpy: number;
+    goods: number;
+    option: number;
+    domestic: number;
+    intl: number;
+    other: number;
+    line_nos: string;
+  }>;
 };
 
 /**
@@ -195,7 +208,20 @@ export function buildCostRegistrationPayload(
         .map((i) => ({ level: i.level, kind: i.kind, message: i.message })),
     },
   }));
-  return { payload: { mode, shipments, lots }, skippedCodes: [...skipped].sort() };
+  const supplements = cost.supplements
+    .filter((s) => s.totalJpy > 0)
+    .map((s) => ({
+      product_code: s.productCode,
+      source_shipment_id: s.shipmentId,
+      total_jpy: round4(s.totalJpy),
+      goods: round4(s.total.goods),
+      option: round4(s.total.option),
+      domestic: round4(s.total.domestic),
+      intl: round4(s.total.intl),
+      other: round4(s.total.other),
+      line_nos: [...s.lineNos].sort((a, b) => a - b).join(","),
+    }));
+  return { payload: { mode, shipments, lots, supplements }, skippedCodes: [...skipped].sort() };
 }
 
 export type CostRegistrationResult = {
@@ -211,7 +237,50 @@ export type CostRegistrationResult = {
     opening?: number;
     skipped?: boolean;
   }>;
+  /** 前の便の原価への上乗せの結果。古い cost_lots.sql のままだとこの項目自体がない */
+  supplements?: Array<{
+    product_code: string;
+    source_shipment_id: string;
+    target_shipment_id?: string;
+    qty_in?: number;
+    unit_added?: number;
+    unit_cost_before?: number;
+    unit_cost_after?: number;
+    /** added：足した / already：登録済み / no_target：前の便が見つからない */
+    status: "added" | "already" | "no_target";
+  }>;
 };
+
+/**
+ * 上乗せ先の候補を調べる：商品ごとに「その便より前でいちばん新しい便」と、上乗せ済みかどうか。
+ * 戻り値のキーは previousLotKey(便, 商品コード小文字)。cost_lots.sql が古いと例外になる。
+ */
+export async function fetchPreviousLots(
+  pairs: Array<{ productCode: string; shipmentId: string }>,
+): Promise<Map<string, PreviousLot>> {
+  const map = new Map<string, PreviousLot>();
+  if (pairs.length === 0) return map;
+  const { data, error } = await requireClient().rpc("cost_previous_lots", {
+    p: pairs.map((pair) => ({ product_code: pair.productCode, shipment_id: pair.shipmentId })),
+  });
+  if (error) throw new Error(describe(error));
+  for (const row of (data ?? []) as Array<{
+    product_code_lc: string;
+    shipment_id: string;
+    prev_shipment_id: string | null;
+    prev_qty_in: number | null;
+    prev_unit_cost: number | string | null;
+    supplement_applied: boolean | null;
+  }>) {
+    map.set(previousLotKey(row.shipment_id, row.product_code_lc), {
+      prevShipmentId: row.prev_shipment_id,
+      prevQtyIn: row.prev_qty_in === null ? null : Number(row.prev_qty_in),
+      prevUnitCost: row.prev_unit_cost === null ? null : Number(row.prev_unit_cost),
+      supplementApplied: Boolean(row.supplement_applied),
+    });
+  }
+  return map;
+}
 
 export async function registerCostReceipt(
   payload: CostRegistrationPayload,
