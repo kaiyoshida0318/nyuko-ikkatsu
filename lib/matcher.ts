@@ -249,9 +249,22 @@ function floorSortValue(value: string): [number, string] {
   return [999999, value];
 }
 
+/** 届いた発注（MMDD-数量）に付いている入庫時メモを、重複なしで「 / 」区切りにする */
+function receiveNoteText(
+  incomingRows: ExtractedRow[],
+  notes: Array<{ orderKey: string; note: string }> | undefined,
+): string {
+  if (!notes || notes.length === 0) return "";
+  const keys = new Set(incomingRows.map((row) => row.key));
+  const hit = notes.filter((item) => keys.has(item.orderKey)).map((item) => item.note);
+  return [...new Set(hit)].join(" / ");
+}
+
 export function buildNyukoRows(
   extracted: ExtractedRow[],
   masters: MasterRecord[],
+  // 入庫時メモ（商品コード小文字 → 発注ごとのメモ）。発注のときに OrderBoard で付けたもの
+  receiveNotes: Map<string, Array<{ orderKey: string; note: string }>> = new Map(),
 ): NyukoListRow[] {
   const masterIndex = new Map<string, MasterRecord>();
   for (const master of masters) {
@@ -277,7 +290,9 @@ export function buildNyukoRows(
       商品コード: productCode,
       商品名: master?.productName || "(商品情報未登録)",
       入庫数: quantity,
-      備考: master ? "" : "product-data-hubに商品情報なし",
+      備考: master
+        ? receiveNoteText(incomingRows, receiveNotes.get(productCodeLc))
+        : "product-data-hubに商品情報なし",
     });
   }
 

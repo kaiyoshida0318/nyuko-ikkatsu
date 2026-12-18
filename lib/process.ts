@@ -7,7 +7,7 @@ import {
 import { parseCostFiles } from "./costParser";
 import type { ShipmentCostSource } from "./costTypes";
 import { parsePackingFiles } from "./parser";
-import { fetchProductHubRecords } from "./productHub";
+import { fetchProductHubRecords, fetchReceiveNotes } from "./productHub";
 import type {
   ExtractedRow,
   MasterRecord,
@@ -140,7 +140,9 @@ async function buildProcessResultFromRows(
   const matchResult = matchAndConsume(extracted, orders);
   const neRows = buildNeRows(matchResult);
   const productDbUpdateRows = buildProductDbUpdateRows(matchResult);
-  const nyukoRows = buildNyukoRows(extracted, masters);
+  // 入庫時メモ（発注のときに付けたメモ）。届いた発注の分だけ、入庫リストの備考に出す
+  const receiveNotes = await fetchReceiveNotes(productHubSettings, productCodes);
+  const nyukoRows = buildNyukoRows(extracted, masters, receiveNotes);
 
   return {
     // FileオブジェクトはlocalStorageに保存できないため、復元後の再処理用に

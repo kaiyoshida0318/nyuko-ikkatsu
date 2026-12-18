@@ -299,3 +299,48 @@ export async function updateProductHubOrders(
   }
 }
 
+
+
+// 入庫時メモ：発注のとき（OrderBoard）に付けたメモ。届いた発注（商品コード＋MMDD-数量）のメモを入庫リストの備考に出す。
+export type ReceiveNote = { orderKey: string; note: string }
+
+/**
+ * 商品コード（小文字）→ その商品の発注ごとのメモ。
+ * 表（order_receive_notes）がまだない・読めないときは空で返す（入庫処理は止めない）。
+ */
+export async function fetchReceiveNotes(settings: ProductHubSettings, productCodes: string[]): Promise<Map<string, ReceiveNote[]>> {
+  const notes = new Map<string, ReceiveNote[]>()
+  const apiKey = settings.apiKey.trim()
+  const accessToken = settings.accessToken.trim()
+  if (!settings.apiUrl.trim() || !apiKey || !accessToken) return notes
+
+  const codes = [...new Set(productCodes.map((code) => code.trim().toLowerCase()).filter(Boolean))]
+  if (codes.length === 0) return notes
+
+  try {
+    const endpoint = normalizeSupabaseUrl(settings.apiUrl).replace(new RegExp(`/${PRODUCTS_TABLE_NAME}$`), '/order_receive_notes')
+    for (const chunk of chunkCodes(codes)) {
+      const url = new URL(endpoint)
+      url.searchParams.set('select', 'product_code,order_key,note')
+      url.searchParams.set('product_code', `in.(${chunk.map(escapePostgrestInValue).join(',')})`)
+      const response = await fetch(url.toString(), {
+        method: 'GET',
+        headers: { apikey: apiKey, Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+      })
+      if (!response.ok) return notes
+      const rows = (await response.json()) as Array<{ product_code?: unknown; order_key?: unknown; note?: unknown }>
+      for (const row of rows ?? []) {
+        const code = String(row.product_code ?? '').trim().toLowerCase()
+        const orderKey = String(row.order_key ?? '').trim()
+        const note = String(row.note ?? '').trim()
+        if (!code || !orderKey || !note) continue
+        const list = notes.get(code) ?? []
+        list.push({ orderKey, note })
+        notes.set(code, list)
+      }
+    }
+  } catch {
+    // メモが読めなくても入庫処理は進める
+  }
+  return notes
+}
