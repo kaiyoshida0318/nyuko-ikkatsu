@@ -8,6 +8,9 @@ type ProductHubApiRow = {
   rack_number?: unknown
   rack_level?: unknown
   sticker_color?: unknown
+  sticker_color_1?: unknown
+  sticker_color_2?: unknown
+  sticker_color_3?: unknown
   order_memo_1?: unknown
   order_1?: unknown
   rakumart_url_1?: unknown
@@ -38,7 +41,9 @@ const SELECT_COLUMNS = [
   'floor',
   'rack_number',
   'rack_level',
-  'sticker_color',
+  'sticker_color_1',
+  'sticker_color_2',
+  'sticker_color_3',
   'order_memo_1',
   'rakumart_url_1',
   'order_memo_2',
@@ -55,6 +60,15 @@ function normalizeCell(value: unknown): string | null {
   const text = String(value ?? '').trim()
   if (!text || text === '■' || text === 'nan' || text === 'None') return null
   return text
+}
+
+// 商品DBの「シール1〜3」（sticker_color_1〜3）を、入庫リストのシール列用に「/」でつなぐ。
+// 空・「-」は無視する。旧カラム sticker_color は更新されていないため参照しない。
+function buildStickerColor(row: ProductHubApiRow): string {
+  return [row.sticker_color_1, row.sticker_color_2, row.sticker_color_3]
+    .map(normalizeCell)
+    .filter((value): value is string => Boolean(value) && !/^[-－ー‐]+$/.test(value as string))
+    .join('/')
 }
 
 function normalizeSupabaseUrl(input: string): string {
@@ -102,7 +116,7 @@ function toRecord(row: ProductHubApiRow): ProductHubRecord | null {
     floor: normalizeCell(row.floor) ?? '',
     rackNumber: normalizeCell(row.rack_number) ?? '',
     rackLevel: normalizeCell(row.rack_level) ?? '',
-    stickerColor: normalizeCell(row.sticker_color) ?? '',
+    stickerColor: buildStickerColor(row),
     orders: [
       row.order_memo_1 ?? row.order_1,
       row.order_memo_2 ?? row.order_2,
