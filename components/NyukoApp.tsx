@@ -1065,6 +1065,49 @@ function OtherRowsTable({
   );
 }
 
+function RmRatioCell({
+  ratios,
+  productCodeLc,
+}: {
+  ratios: ProcessResult["rmRatios"];
+  productCodeLc: string;
+}) {
+  if (ratios === undefined)
+    return <span className="rm-ratio-empty">再処理で表示</span>;
+  if (ratios === null)
+    return <span className="rm-ratio-empty">取得失敗</span>;
+  const lines = ratios[productCodeLc] ?? [];
+  if (lines.length === 0)
+    return <span className="rm-ratio-empty">レシピなし</span>;
+
+  // 本体の数を出す。付属品はマウスを乗せたときの説明にだけ出す
+  const mainLines = lines.filter((line) => line.role === "main");
+  const shown = mainLines.length > 0 ? mainLines : lines;
+  const groups = new Map<number, string[]>();
+  for (const line of shown) {
+    const label = line.spec || line.itemName;
+    groups.set(line.rm, [...(groups.get(line.rm) ?? []), label]);
+  }
+  const title = lines
+    .map((line) =>
+      `${line.role === "accessory" ? "付属品" : "本体"} ${line.itemName} ${line.spec} … NE1:RM${line.rm}`.replace(/\s+/g, " "),
+    )
+    .join("\n");
+
+  return (
+    <div className="rm-ratio-list" title={title}>
+      {[...groups.entries()].map(([rm, labels]) => (
+        <span key={rm} className={rm === 1 ? "" : "is-multiple"}>
+          <strong>NE1:RM{rm}</strong>
+          {shown.length > 1 && (
+            <small>{labels.filter(Boolean).join("、")}</small>
+          )}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 function ExtractedRowsEditPanel({
   result,
   corrections,
@@ -1275,6 +1318,12 @@ function ExtractedRowsEditPanel({
                 <th rowSpan={2}>商品名</th>
                 <th rowSpan={2}>商品DBオーダー状況</th>
                 <th
+                  rowSpan={2}
+                  title="NEの1つに対して、ラクマートで何個か（商品DBの発注レシピの値）"
+                >
+                  NE1:RM
+                </th>
+                <th
                   className="warning-group-header warning-group-header--delivery"
                   colSpan={3}
                 >
@@ -1372,6 +1421,14 @@ function ExtractedRowsEditPanel({
                           {productRecord ? "登録キーなし" : "商品DB未登録"}
                         </strong>
                       )}
+                    </td>
+                    <td className="warning-rm-ratio-cell">
+                      <RmRatioCell
+                        ratios={result.rmRatios}
+                        productCodeLc={
+                          productRecord?.productCodeLc ?? row.productCodeLc
+                        }
+                      />
                     </td>
                     <td className="warning-delivery-start">{row.sourceKey}</td>
                     <td>

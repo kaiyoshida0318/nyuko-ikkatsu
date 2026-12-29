@@ -4895,3 +4895,33 @@ html[data-theme="dark"] .cost-table td:nth-child(2) {
 .cost-issue-card--warning .cost-editor-fields {
   margin-top: 10px;
 }
+
+/* NE1:RM（NEの1つに対してラクマートで何個か） */
+.warning-rm-ratio-cell {
+  min-width: 110px;
+  max-width: 200px;
+}
+
+.rm-ratio-list {
+  display: grid;
+  gap: 4px;
+}
+
+.rm-ratio-list strong {
+  display: block;
+  white-space: nowrap;
+}
+
+.rm-ratio-list .is-multiple strong {
+  color: #b45309;
+}
+
+.rm-ratio-list small,
+.rm-ratio-empty {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+html[data-theme="dark"] .rm-ratio-list .is-multiple strong {
+  color: #fbbf24;
+}

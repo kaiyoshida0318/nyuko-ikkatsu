@@ -7,7 +7,7 @@ import {
 import { parseCostFiles } from "./costParser";
 import type { ShipmentCostSource } from "./costTypes";
 import { parsePackingFiles } from "./parser";
-import { fetchProductHubRecords, fetchReceiveNotes } from "./productHub";
+import { fetchProductHubRecords, fetchReceiveNotes, fetchRmRatios } from "./productHub";
 import type {
   ExtractedRow,
   MasterRecord,
@@ -142,6 +142,11 @@ async function buildProcessResultFromRows(
   const productDbUpdateRows = buildProductDbUpdateRows(matchResult);
   // 入庫時メモ（発注のときに付けたメモ）。届いた発注の分だけ、入庫リストの備考に出す
   const receiveNotes = await fetchReceiveNotes(productHubSettings, productCodes);
+  // 発注レシピの NE1:RM◯（画面の表示だけに使う。入庫数の計算には使わない）
+  const rmRatios = await fetchRmRatios(productHubSettings, [
+    ...productCodes,
+    ...productRecords.map((record) => record.productCode),
+  ]);
   const nyukoRows = buildNyukoRows(extracted, masters, receiveNotes);
 
   return {
@@ -153,6 +158,7 @@ async function buildProcessResultFromRows(
     supplementRows,
     otherRows,
     productHubRecords: productRecords,
+    rmRatios,
     matchResult,
     neRows,
     productDbUpdateRows,

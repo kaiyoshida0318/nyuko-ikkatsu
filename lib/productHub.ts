@@ -1,4 +1,4 @@
-import type { ProductDbUpdateRow, ProductHubRecord, ProductHubSettings } from './types'
+import type { ProductDbUpdateRow, ProductHubRecord, ProductHubSettings, RmRatioLine } from './types'
 
 type ProductHubApiRow = {
   product_code?: unknown
@@ -357,4 +357,105 @@ export async function fetchReceiveNotes(settings: ProductHubSettings, productCod
     // メモが読めなくても入庫処理は進める
   }
   return notes
+}
+
+// NE1:RM◯：商品DBの発注レシピにある「NEの1つに対して、ラクマートで何個発注するか」
+type RecipeApiRow = {
+  product_code?: unknown
+  rakumart_order_items?: Array<{
+    item_name?: unknown
+    role?: unknown
+    sort_order?: unknown
+    rakumart_order_sources?: Array<{
+      priority?: unknown
+      enabled?: unknown
+      rakumart_order_lines?: Array<{ options?: unknown; quantity_multiplier?: unknown; sort_order?: unknown }> | null
+    }> | null
+  }> | null
+}
+
+const RECIPE_SELECT =
+  'product_code,rakumart_order_items(item_name,role,sort_order,rakumart_order_sources(priority,enabled,rakumart_order_lines(options,quantity_multiplier,sort_order)))'
+
+function recipeSpec(options: unknown): string {
+  if (!Array.isArray(options)) return ''
+  return options
+    .map((option) => String((option as { value?: unknown } | null)?.value ?? '').trim())
+    .filter(Boolean)
+    .join(' / ')
+}
+
+function toRmRatioLines(row: RecipeApiRow): RmRatioLine[] {
+  const items = [...(row.rakumart_order_items ?? [])].sort(
+    (a, b) => Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0),
+  )
+  return items.flatMap((item) => {
+    // 仕入先が複数あるときは、発注と同じく有効なもののうち1番目を使う
+    const source = [...(item.rakumart_order_sources ?? [])]
+      .filter((candidate) => candidate.enabled !== false)
+      .sort((a, b) => Number(a.priority ?? 0) - Number(b.priority ?? 0))[0]
+    const lines = [...(source?.rakumart_order_lines ?? [])].sort(
+      (a, b) => Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0),
+    )
+    return lines.flatMap((line): RmRatioLine[] => {
+      const rm = Number(line.quantity_multiplier)
+      if (!(rm > 0)) return []
+      return [{
+        rm,
+        itemName: String(item.item_name ?? '').trim(),
+        role: item.role === 'accessory' ? 'accessory' : 'main',
+        spec: recipeSpec(line.options),
+      }]
+    })
+  })
+}
+
+/**
+ * 商品コード（小文字）→ 発注レシピの NE1:RM◯。レシピのない商品は入らない。
+ * 読めないときは null（表示だけに使うので、入庫処理は止めない）。
+ */
+export async function fetchRmRatios(
+  settings: ProductHubSettings,
+  productCodes: string[],
+): Promise<Record<string, RmRatioLine[]> | null> {
+  const apiKey = settings.apiKey.trim()
+  const accessToken = settings.accessToken.trim()
+  if (!settings.apiUrl.trim() || !apiKey || !accessToken) return null
+
+  const codes = [
+    ...new Set(
+      productCodes.flatMap((code) => {
+        const trimmed = code.trim()
+        return trimmed ? [trimmed, trimmed.toLowerCase()] : []
+      }),
+    ),
+  ]
+  const ratios: Record<string, RmRatioLine[]> = {}
+
+  try {
+    const endpoint = normalizeSupabaseUrl(settings.apiUrl).replace(new RegExp(`/${PRODUCTS_TABLE_NAME}$`), '/rakumart_order_recipes')
+    for (const chunk of chunkCodes(codes)) {
+      const url = new URL(endpoint)
+      url.searchParams.set('select', RECIPE_SELECT)
+      url.searchParams.set('enabled', 'eq.true')
+      url.searchParams.set('product_code', `in.(${chunk.map(escapePostgrestInValue).join(',')})`)
+      const response = await fetch(url.toString(), {
+        method: 'GET',
+        headers: { apikey: apiKey, Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+      })
+      if (!response.ok) {
+        console.warn('NE1:RM の取得に失敗しました:', response.status, await response.text())
+        return null
+      }
+      for (const row of (await response.json()) as RecipeApiRow[]) {
+        const code = String(row.product_code ?? '').trim().toLowerCase()
+        const lines = toRmRatioLines(row)
+        if (code && lines.length > 0) ratios[code] = lines
+      }
+    }
+  } catch (err) {
+    console.warn('NE1:RM の取得に失敗しました:', err)
+    return null
+  }
+  return ratios
 }

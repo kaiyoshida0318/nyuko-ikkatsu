@@ -167,6 +167,17 @@ export type RowCorrection = {
 
 export type RowCorrectionMap = Record<string, RowCorrection>;
 
+/** 商品DBの発注レシピの明細1行：NEの1つに対してラクマートで何個か（NE1:RM◯） */
+export type RmRatioLine = {
+  /** NE1あたりのRM数 */
+  rm: number;
+  itemName: string;
+  /** main：本体 / accessory：付属品 */
+  role: "main" | "accessory";
+  /** 規格（色・サイズなど）を「 / 」でつないだもの */
+  spec: string;
+};
+
 export type ProcessResult = {
   /**
    * 再処理用の元データ。ブラウザのFileはlocalStorageへ保存できないため、
@@ -180,6 +191,11 @@ export type ProcessResult = {
   supplementRows?: ExtractedRow[];
   otherRows: OtherPackingRow[];
   productHubRecords: ProductHubRecord[];
+  /**
+   * 商品コード（小文字）→ 発注レシピの NE1:RM◯。レシピのない商品は入らない。
+   * null：読み込みに失敗 / undefined：この項目ができる前に保存されたデータ
+   */
+  rmRatios?: Record<string, RmRatioLine[]> | null;
   matchResult: MatchResult;
   neRows: NeUpdateRow[];
   productDbUpdateRows: ProductDbUpdateRow[];
